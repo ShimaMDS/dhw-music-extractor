@@ -1,0 +1,20 @@
+__pycache__/
+*.pyc
+# fetched or built by the build / package scripts, never committed
+native/third_party/*-dl/
+native/**/build/
+bin/
+python/
+release/
+work/
+*.log
+*.wav
+*.flac
+*.ogg
+*.bnk
+*.pck
+package/cache/
+# working notes for whoever continues the work: kept locally, not published (2026-12-14)
+HANDOVER.md
+# a developer's own tool paths (read by extractor\locate.py and native\oggenc\test_oggenc.py)
+dev_paths.local.json

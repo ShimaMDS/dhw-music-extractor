@@ -1,0 +1,42 @@
+DHW Music Extractor
+===================
+
+Extracts Devil May Cry 5's battle music from YOUR OWN copy of DMC5 for the Monster Hunter Wilds mod
+"Devil Hunter - Wilds". Nothing from DMC5 is included in this download, and the tool only reads your DMC5 folder:
+it never writes there.
+
+You need
+  - Devil May Cry 5 installed (Steam). The battle-track DLC packs add more tracks; you get whatever you own.
+  - Monster Hunter Wilds with the mod Devil Hunter - Wilds.
+  - About 210 MB free (Compressed) or 860 MB (Original quality) for all 20 tracks.
+
+How to use
+  1. Unzip the "DHW Music Extractor" folder into your Monster Hunter Wilds folder (next to
+     MonsterHunterWilds.exe). It also works from anywhere else: the tool then finds Wilds through Steam.
+  2. Double-click "Extract DMC5 Music.bat".
+  3. It shows the folders it found and which tracks your DMC5 has. If it cannot find DMC5, drag the DMC5 folder
+     (the one holding re_chunk_000.pak) into the window and press Enter.
+  4. Choose how to save the music:
+       1) Compressed       - Ogg Vorbis, about 210 MB for all 20 tracks (recommended)
+       2) Original quality - lossless FLAC, about 860 MB for all 20 tracks
+     "Original quality" is exactly what DMC5 itself plays (DMC5 stores its music as Wwise Vorbis, so this is the
+     best copy there is). "Compressed" is that, encoded once more as Ogg Vorbis (gapless): you are very unlikely
+     to hear the difference.
+  5. Press Enter to confirm. It takes a few minutes. The music goes to
+     <Wilds>\reframework\data\DevilHunterWilds\music\ and the mod picks it up next time you start the game.
+
+Later
+  - Run it again any time: finished tracks are skipped. Bought a DLC pack? Run it again to add those tracks.
+  - Tracks saved as Original quality can be converted to Compressed afterwards: the tool offers it when it finds
+    them (it frees about three quarters of their space).
+
+Options (for the command line)
+  "Extract DMC5 Music.bat" --list                list the tracks and exit
+  --theme ID   --all-battle   --format ogg|flac   --yes   --dmc5 FOLDER   --out FOLDER   --compress-original
+  --force (redo finished tracks)
+
+If something goes wrong, the window says what and why in plain words. Nothing is changed in DMC5 or Wilds
+except the music folder above.
+
+Licences: see LICENSE.txt (this tool) and THIRD_PARTY.txt (Python, vgmstream, libogg, libvorbis, libFLAC).
+Devil May Cry 5 and its music belong to Capcom.

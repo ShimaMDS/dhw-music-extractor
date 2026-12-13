@@ -1,0 +1,406 @@
+"""DHW Music Extractor: the friendly front end.
+
+Finds DMC5 and Monster Hunter Wilds, lists which battle tracks your DMC5 has, asks how to save them and extracts them
+for the mod Devil Hunter - Wilds. Reads DMC5, never writes there. Run through `Extract DMC5 Music.bat`
+(`python\\python.exe -I extractor\\dhw_music.py`), or with flags:
+
+    --list                 show the tracks and exit
+    --all-battle           extract every track present (default when nothing else is given)
+    --theme ID             extract one track (repeatable)
+    --dmc5 DIR  --out DIR  folders (default: found automatically)
+    --format ogg|flac|compressed|original
+    --compress-original    also convert tracks saved earlier as Original quality (FLAC) to Compressed (Ogg)
+    --force                redo finished tracks
+    --yes                  no questions (format defaults to Compressed)
+    --no-pause             don't wait for Enter at the end
+
+What `extract_dmc5_music.py` must offer (the adapter `Backend` below is the only code that touches it):
+    THEMES, ALIASES, Session(a, work) with .present(info) .discover_extra() .build(tid, info) .extract(tid, info),
+    describe(m) -> {'est_mb': FLAC MB, ...}, is_complete(out, tid), low_priority(), normalize(a, tid) (optional),
+    where `a` has: dmc5, out, format ('ogg' | 'flac'), quality, structure_only, keep_work, vgmstream, oggenc.
+    Session.extract(tid, info) writes the stems in a.format itself (no separate to_ogg step).
+And `compress_music.main(argv)` must accept `--oggenc EXE` (no ffmpeg), as well as its existing options.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import types
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:               # python -I does not add the script folder for imported modules
+    sys.path.insert(0, HERE)
+
+import locate  # noqa: E402
+
+OGG_RATIO = 0.244          # Ogg q6 size / FLAC size (about 210 MB / 860 MB for all 20 tracks)
+FALLBACK_FLAC_MB = 43.0    # per track, when a size can't be estimated
+FORMAT_WORDS = {'ogg': 'ogg', 'compressed': 'ogg', 'flac': 'flac', 'original': 'flac'}
+
+PACKS = {'bgm_ingame': 'the base game',
+         'bgm_dlc_set_01': 'Battle Tracks pack 1 (Devil May Cry 1)',
+         'bgm_dlc_set_02': 'Battle Tracks pack 2 (Devil May Cry 2)',
+         'bgm_dlc_set_03': 'Battle Tracks pack 3 (Devil May Cry 3)',
+         'bgm_dlc_set_04': 'Battle Tracks pack 4 (Devil May Cry 4)',
+         'bgm_dlc_set_05_bst': 'Special Edition Battle Tracks pack',
+         'bgm_m20_boss': 'the base game'}
+
+
+def pack_name(bank):
+    return PACKS.get(bank, bank)
+
+
+# ------------------------------------------------------------------------------------------------ backend
+
+class Backend:
+    """The only code that talks to extract_dmc5_music.py / compress_music.py (see the module docstring)."""
+
+    def __init__(self, dmc5, out, fmt, vgmstream, oggenc, force=False):
+        self.emx = _load('extract_dmc5_music')
+        self.out = out
+        self.a = types.SimpleNamespace(dmc5=dmc5, out=out, format=fmt, quality=6.0, structure_only=False,
+                                       keep_work=False, vgmstream=vgmstream, oggenc=oggenc, force=force,
+                                       ffmpeg=None, wwiser=None)
+        self.emx.low_priority()
+        self.work = tempfile.mkdtemp(prefix='dhw_music_')
+        self.session = self.emx.Session(self.a, self.work)
+        self._themes = None
+
+    def themes(self):
+        if self._themes is None:
+            t = dict(self.emx.THEMES)
+            t.update(self.session.discover_extra())
+            self._themes = t
+        return self._themes
+
+    def tracks(self):
+        """[{id, title, who, bank, present, est_flac_mb}] in catalogue order; jukebox 17 (never in DMC5) is left out."""
+        rows = []
+        for tid, info in self.themes().items():
+            if not info.get('bank'):
+                continue
+            present = bool(self.session.present(info))
+            est = FALLBACK_FLAC_MB
+            if present:
+                try:
+                    _, _, m = self.session.build(tid, info)
+                    est = float(self.emx.describe(m)['est_mb'])
+                except Exception:
+                    pass
+            rows.append(dict(id=tid, title=info['title'], who=info.get('who', ''), bank=info['bank'],
+                             present=present, est_flac_mb=est))
+        return rows
+
+    def resolve(self, name):
+        tid = self.emx.ALIASES.get(name, name)
+        return tid if tid in self.themes() else None
+
+    def extract(self, tid):
+        self.session.extract(tid, self.themes()[tid])
+        norm = getattr(self.emx, 'normalize', None)
+        if norm:
+            norm(self.a, tid)
+
+    def is_complete(self, tid):
+        return self.emx.is_complete(self.out, tid)
+
+    def compress(self, tids):
+        """Convert finished FLAC tracks to Ogg (verified stems only, FLACs deleted). Returns the failed track ids."""
+        cm = _load('compress_music')
+        bad = []
+        for tid in tids:
+            args = ['--theme', tid, '--music-dir', self.out, '--quality', '6', '--delete-flac']
+            if self.a.oggenc:
+                args += ['--oggenc', self.a.oggenc]
+            if cm.main(args) != 0:
+                bad.append(tid)
+        return bad
+
+    def close(self):
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+def _load(name):
+    path = os.path.join(HERE, name + '.py')
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ------------------------------------------------------------------------------------------------ helpers
+
+def existing_format(out, tid):
+    """'flac' / 'ogg' for a finished track's saved audio, None if nothing there."""
+    d = os.path.join(out, tid, 'audio')
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return None
+    if any(n.lower().endswith('.flac') for n in names):
+        return 'flac'
+    if any(n.lower().endswith('.ogg') for n in names):
+        return 'ogg'
+    return None
+
+
+def folder_mb(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total / 1e6
+
+
+def fmt_mb(mb):
+    return '%.1f GB' % (mb / 1000) if mb >= 1000 else '%.0f MB' % mb
+
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(prog='dhw_music', description='Extract DMC5 battle music for Devil Hunter - Wilds.')
+    ap.add_argument('--list', action='store_true')
+    ap.add_argument('--all-battle', action='store_true')
+    ap.add_argument('--theme', action='append', default=[])
+    ap.add_argument('--dmc5')
+    ap.add_argument('--out')
+    ap.add_argument('--format', choices=sorted(FORMAT_WORDS))
+    ap.add_argument('--compress-original', action='store_true')
+    ap.add_argument('--force', action='store_true')
+    ap.add_argument('--yes', '-y', action='store_true')
+    ap.add_argument('--no-pause', action='store_true')
+    return ap.parse_args(argv)
+
+
+class Env:
+    """Everything the front end touches outside itself; tests replace these."""
+
+    def __init__(self, input_fn=input, print_fn=print, backend_factory=Backend, loc=locate, reg=None, root=None):
+        self.input, self.print, self.backend_factory = input_fn, print_fn, backend_factory
+        self.loc, self.reg, self.root = loc, reg, root
+
+
+def ask(env, prompt, default=''):
+    try:
+        t = env.input(prompt).strip()
+    except EOFError:
+        t = ''
+    return t or default
+
+
+def ask_yes(env, prompt, default_yes):
+    t = ask(env, prompt + (' [Y/n] ' if default_yes else ' [y/N] ')).lower()
+    return default_yes if not t else t.startswith('y')
+
+
+# ------------------------------------------------------------------------------------------------ the flow
+
+def find_dmc5(env, given):
+    p = env.print
+    if given:
+        d = env.loc.resolve_dmc5_input(given)
+        if not d:
+            raise UserError('The DMC5 folder "%s" does not contain %s.' % (given, env.loc.DMC5_MARKER))
+        return d
+    d = env.loc.find_dmc5(env.reg)
+    if d:
+        return d
+    p('Could not find Devil May Cry 5 in your Steam libraries.')
+    for _ in range(3):
+        p('Drag the Devil May Cry 5 folder (the one holding %s) into this window and press Enter,' % env.loc.DMC5_MARKER)
+        t = ask(env, 'or just press Enter to quit: ')
+        if not t:
+            break
+        d = env.loc.resolve_dmc5_input(t)
+        if d:
+            return d
+        p('That folder has no %s in it. Try again.' % env.loc.DMC5_MARKER)
+    raise UserError('Devil May Cry 5 was not found. Install it (or point this tool at its folder with --dmc5) and '
+                    'try again.')
+
+
+def find_out(env, given, dmc5):
+    if given:
+        out = os.path.abspath(given)
+    else:
+        wilds = env.loc.find_wilds(env.root, env.reg)
+        if not wilds:
+            raise UserError('Monster Hunter Wilds was not found. Unzip this folder into the Monster Hunter Wilds '
+                            'folder (next to MonsterHunterWilds.exe), or choose a folder with --out.')
+        out = env.loc.music_dir(wilds)
+    problem = env.loc.check_output(out, dmc5)
+    if problem:
+        raise UserError(problem)
+    return out
+
+
+class UserError(Exception):
+    pass
+
+
+def show_tracks(env, rows, out, backend):
+    p = env.print
+    p('Battle tracks in your DMC5:')
+    for r in rows:
+        if not r['present']:
+            p('  -  %-38s needs DLC: %s' % (r['title'], pack_name(r['bank'])))
+            continue
+        have = existing_format(out, r['id']) if backend.is_complete(r['id']) else None
+        state = {'ogg': 'already extracted (Compressed)', 'flac': 'already extracted (Original quality)',
+                 None: ''}[have]
+        p('  *  %-38s %s' % (r['title'], state))
+    p('')
+
+
+def run(argv, env=None):
+    env = env or Env()
+    a = parse_args(argv)
+    p = env.print
+    interactive = not a.yes
+    backend = None
+    try:
+        p('DHW Music Extractor: DMC5 battle music for Devil Hunter - Wilds')
+        p('')
+        dmc5 = find_dmc5(env, a.dmc5)
+        out = find_out(env, a.out, dmc5)
+        p('DMC5 folder:  %s' % dmc5)
+        p('Output folder: %s' % out)
+        p('')
+        vgm = env.loc.find_vgmstream(env.root)
+        enc = env.loc.find_oggenc(env.root)
+        if not vgm and not a.list:
+            raise UserError('vgmstream-cli.exe is missing from this tool (expected in bin\\vgmstream). '
+                            'Unzip the whole download again.')
+        if not enc and not a.list:
+            raise UserError('dhw_oggenc.exe is missing from this tool (expected in bin). '
+                            'Unzip the whole download again.')
+        fmt = FORMAT_WORDS[a.format] if a.format else None
+        backend = env.backend_factory(dmc5, out, fmt or 'ogg', vgm, enc, a.force)
+        rows = backend.tracks()
+        show_tracks(env, rows, out, backend)
+        present = [r for r in rows if r['present']]
+        if a.list:
+            return 0
+        if not present:
+            raise UserError('None of the DMC5 battle music was found in this install.')
+
+        by_id = {r['id']: r for r in rows}
+        if a.theme:
+            todo = []
+            for name in a.theme:
+                tid = backend.resolve(name)
+                if tid is None or tid not in by_id:
+                    raise UserError('Unknown track "%s". Use --list to see the ids.' % name)
+                if not by_id[tid]['present']:
+                    raise UserError('"%s" needs DLC: %s.' % (by_id[tid]['title'], pack_name(by_id[tid]['bank'])))
+                todo.append(by_id[tid])
+        else:
+            todo = present
+        if not a.force:
+            todo = [r for r in todo if not backend.is_complete(r['id'])]
+
+        failures = []
+        if todo:
+            flac_mb = sum(r['est_flac_mb'] for r in todo)
+            if fmt is None:
+                if interactive:
+                    p('How should the music be saved?')
+                    p('  1) Compressed       - Ogg Vorbis, about %s for %s (recommended)'
+                      % (fmt_mb(flac_mb * OGG_RATIO), _count(todo)))
+                    p('  2) Original quality - lossless FLAC, about %s for %s' % (fmt_mb(flac_mb), _count(todo)))
+                    p('"Original quality" is exactly what DMC5 itself plays (it stores its music as Wwise Vorbis);')
+                    p('"Compressed" is that, encoded once more as Ogg Vorbis (gapless, hard to tell apart).')
+                    c = ask(env, 'Choose 1 or 2 [1]: ', '1')
+                    while c not in ('1', '2'):
+                        c = ask(env, 'Please type 1 or 2 [1]: ', '1')
+                    fmt = 'ogg' if c == '1' else 'flac'
+                    p('')
+                else:
+                    fmt = 'ogg'
+            backend.a.format = fmt
+            size = flac_mb * (OGG_RATIO if fmt == 'ogg' else 1)
+            if interactive and not ask_yes(env, 'Extract %s (about %s)?' % (_count(todo), fmt_mb(size)), True):
+                p('Nothing extracted.')
+                return 0
+            p('')
+            for i, r in enumerate(todo, 1):
+                p('[%d/%d] %s' % (i, len(todo), r['title']))
+                try:
+                    backend.extract(r['id'])
+                except KeyboardInterrupt:
+                    raise
+                except Exception as e:  # keep going: one broken track shouldn't lose the others
+                    failures.append(r['title'])
+                    p('  FAILED: %s' % e)
+            p('')
+        else:
+            p('Every track you have is already extracted.')
+
+        # 4b: tracks saved earlier as Original quality can be compressed
+        if fmt != 'flac':
+            flacs = [r for r in present if backend.is_complete(r['id']) and existing_format(out, r['id']) == 'flac']
+            if flacs:
+                mb = sum(folder_mb(os.path.join(out, r['id'])) for r in flacs)
+                freed = mb * (1 - OGG_RATIO)
+                if a.compress_original or (interactive and ask_yes(
+                        env, 'Compress the %s saved as Original quality (frees about %s)?'
+                        % (_count(flacs), fmt_mb(freed)), False)):
+                    p('Compressing %s...' % _count(flacs))
+                    bad = backend.compress([r['id'] for r in flacs])
+                    for t in bad:
+                        failures.append(by_id[t]['title'] + ' (compress)')
+                    p('Done compressing.')
+        if failures:
+            p('')
+            p('These did not finish: %s' % ', '.join(failures))
+            p('Run the tool again to retry them; finished tracks are skipped.')
+            return 1
+        p('All done. Start Monster Hunter Wilds; Devil Hunter - Wilds will find the music.')
+        return 0
+    except UserError as e:
+        p('')
+        p('Problem: %s' % e)
+        return 1
+    except KeyboardInterrupt:
+        p('\nStopped.')
+        return 1
+    except Exception as e:
+        p('')
+        p('Something went wrong: %s' % e)
+        p('If this keeps happening, tell the mod author what this window says.')
+        return 1
+    finally:
+        if backend is not None:
+            try:
+                backend.close()
+            except Exception:
+                pass
+
+
+def _count(rows):
+    return '%d track%s' % (len(rows), '' if len(rows) == 1 else 's')
+
+
+def main(argv=None, env=None):
+    argv = sys.argv[1:] if argv is None else argv
+    env = env or Env()
+    try:
+        code = run(argv, env)
+    except SystemExit:
+        raise
+    if not ({'--yes', '-y', '--no-pause'} & set(argv)):
+        try:
+            env.input('\nPress Enter to close...')
+        except EOFError:
+            pass
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())
