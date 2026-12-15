@@ -184,6 +184,7 @@ class PakSet:
         files += sorted(glob.glob(os.path.join(root, 're_chunk_000.pak.patch_*.pak')))
         files += sorted(glob.glob(os.path.join(root, '*', 're_dlc_000.pak')))
         self.index = {}
+        self.files_read = []          # paks that were actually read, relative to root, in load order
         for fn in files:
             if not os.path.isfile(fn) or os.path.getsize(fn) < 1000:
                 continue
@@ -194,6 +195,7 @@ class PakSet:
                 if flags:
                     raise RuntimeError('%s: pak feature flags 0x%x (not a DMC5 pak?)' % (fn, flags))
                 tbl = f.read(48 * count)
+            self.files_read.append(os.path.relpath(fn, root))
             for i in range(count):
                 hl, hu, off, cs, ds, attr, _ = struct.unpack_from('<IIQQQQQ', tbl, i * 48)
                 self.index[(hl, hu)] = (fn, off, cs, ds, attr)

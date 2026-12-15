@@ -24,9 +24,15 @@ class FakeBackend:
         self.extracted, self.compressed = [], []
         FakeBackend.instances.append(self)
 
+    def paks_read(self):
+        return ['re_chunk_000.pak']
+
     def tracks(self):
-        return [dict(id='nero', title='Devil Trigger', who='', bank='bgm_ingame', present=True, est_flac_mb=100.0),
-                dict(id='dante', title='Subhuman', who='', bank='bgm_ingame', present=True, est_flac_mb=100.0),
+        gone = getattr(FakeBackend, 'no_ingame', False)
+        return [dict(id='nero', title='Devil Trigger', who='', bank='bgm_ingame', present=not gone, est_flac_mb=100.0),
+                dict(id='dante', title='Subhuman', who='', bank='bgm_ingame', present=not gone, est_flac_mb=100.0),
+                dict(id='silver_bullet', title='Silver Bullet', who='', bank='bgm_m20_boss', present=gone,
+                     est_flac_mb=100.0),
                 dict(id='dmc1_public_enemy', title='Public Enemy', who='', bank='bgm_dlc_set_01', present=False,
                      est_flac_mb=43.0)]
 
@@ -179,6 +185,27 @@ def main():
         # 9. Wilds missing and no --out
         code, text = drive(['--yes'], [], FakeLoc(dmc5, None))
         assert code == 1 and 'Monster Hunter Wilds was not found' in text, text
+
+        # 10. character themes missing (no patch_005): named, no "All done", exit code 1, pak list and log file
+        shutil.rmtree(out, ignore_errors=True)
+        FakeBackend.no_ingame = True
+        FakeBackend.instances.clear()
+        code, text = drive(['--yes'], [], loc)
+        FakeBackend.no_ingame = False
+        assert code == 1 and 'All done' not in text, text
+        assert 'NOT EXTRACTED: Devil Trigger, Subhuman' in text, text
+        assert 're_chunk_000.pak.patch_005.pak' in text and 'Verify integrity of game files' in text, text
+        assert 'DMC5 files read: re_chunk_000.pak' in text, text
+        assert 'needs DMC5' in text and 'needs DLC: the base game' not in text, text
+        assert FakeBackend.instances[0].extracted == [('silver_bullet', 'ogg')], text
+        logfile = os.path.join(out, 'extract-log.txt')
+        assert os.path.join(out, 'extract-log.txt') in text, text
+        with open(logfile, encoding='utf-8') as f:
+            assert 'NOT EXTRACTED: Devil Trigger, Subhuman' in f.read()
+        # a normal run still says All done and also names the log
+        shutil.rmtree(out)
+        code, text = drive(['--yes'], [], loc)
+        assert code == 0 and 'All done' in text and 'NOT EXTRACTED' not in text and 'extract-log.txt' in text, text
     print('ok')
 
 

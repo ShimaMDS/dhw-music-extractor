@@ -23,6 +23,11 @@ Run it again to add DLC tracks or finished-track skipping; tracks saved as Origi
 (the tool offers it). Flags: `--list`, `--all-battle`, `--theme ID`, `--format ogg|flac`, `--dmc5`, `--out`, `--yes`,
 `--compress-original`, `--force`. The tool only reads DMC5; it never writes into its folder.
 
+If Devil Trigger, Subhuman, Crimson Cloud or Bury the Light are not found, the tool says so at the end and exits with an
+error: these themes come from DMC5's latest update (`re_chunk_000.pak.patch_005.pak`). In Steam, use Devil May Cry 5 >
+Properties > Installed Files > "Verify integrity of game files", then run the tool again. The window text (including
+which DMC5 `.pak` files were read) is also saved as `extract-log.txt` in the music folder; send that file when asking for help.
+
 Building the release: `native\oggenc\build.ps1`, then `package\make_release.ps1` (see `package\`).
 
 > Status of the developer prototype below: **prototype**. It works on the developer's PC only (Python 3.14, wwiser, vgmstream and ffmpeg at fixed
