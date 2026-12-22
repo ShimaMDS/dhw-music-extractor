@@ -87,13 +87,28 @@ def track_gain(loud, dur):
     return round(max(0.0, g), 1), wm
 
 
+def set_gain(m, name, loud=None):
+    """Put mix_gain_db into the manifest dict from the stems' loudness (`m['loudness']` unless given). Returns it."""
+    files = stem_files(m)
+    loud = dict(m.get('loudness') or {}) if loud is None else loud
+    loud = {f: loud[f] for f in files if f in loud}
+    g, wm = track_gain(loud, files)
+    lp = max((v[1] for v in loud.values()), default=-200)
+    print('%-30s %3d stems  weighted mean %6.1f  peak %6.1f  -> gain %+5.1f dB (mean after %6.1f)' % (
+        name, len(loud), wm, lp, g, wm + g))
+    m['loudness'] = loud
+    m['mix_gain_db'] = g
+    m['mix_gain_rule'] = 'min(%.1f - duration-weighted mean, %.1f - loudest peak), >= 0 (normalize_music.py)' % (
+        TARGET_MEAN, PEAK_CEIL)
+    return g
+
+
 def process(track_dir, ffmpeg, force, dry):
     mp = os.path.join(track_dir, 'manifest.json')
     with open(mp, encoding='utf-8') as fh:
         m = json.load(fh)
     loud = {} if force else dict(m.get('loudness') or {})
-    files = stem_files(m)
-    for f in files:
+    for f in stem_files(m):
         if f in loud:
             continue
         path = os.path.join(track_dir, f)
@@ -101,17 +116,9 @@ def process(track_dir, ffmpeg, force, dry):
             print('  missing %s' % f)
             continue
         loud[f] = list(measure(ffmpeg, path))
-    loud = {f: loud[f] for f in files if f in loud}
-    g, wm = track_gain(loud, files)
-    lp = max((v[1] for v in loud.values()), default=-200)
-    print('%-30s %3d stems  weighted mean %6.1f  peak %6.1f  -> gain %+5.1f dB (mean after %6.1f)' % (
-        os.path.basename(track_dir), len(loud), wm, lp, g, wm + g))
+    g = set_gain(m, os.path.basename(track_dir), loud)
     if dry:
         return g
-    m['loudness'] = loud
-    m['mix_gain_db'] = g
-    m['mix_gain_rule'] = 'min(%.1f - duration-weighted mean, %.1f - loudest peak), >= 0 (normalize_music.py)' % (
-        TARGET_MEAN, PEAK_CEIL)
     tmp = mp + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as fh:
         json.dump(m, fh, indent=1)

@@ -1,15 +1,19 @@
 <#
-Builds release\DHW Music Extractor <version>.zip
+Builds "DHW Music Extractor <version>.zip"
 
-  powershell -ExecutionPolicy Bypass -File package\make_release.ps1 [-Version 0.1.0] [-OggEnc <path to dhw_oggenc.exe>]
+  powershell -ExecutionPolicy Bypass -File package\make_release.ps1 [-Version x.y.z] [-OggEnc <path to dhw_oggenc.exe>]
+      [-OutDir <folder, default release\>]
 
 Downloads python.org's embeddable Python and vgmstream-cli into package\cache\ (gitignored), checks their sha256
 against the values pinned below, and takes bin\dhw_oggenc.exe from native\oggenc\build\ (build it first:
-native\oggenc\build.ps1). Nothing downloaded or built is committed.
+native\oggenc\build.ps1). The version defaults to VERSION in extractor\dhw_music.py. An existing zip is never
+overwritten, and the build stops if a shipped text file names this PC (its user name or its local paths).
+Nothing downloaded or built is committed.
 #>
 param(
-    [string]$Version = '0.1.0',
-    [string]$OggEnc
+    [string]$Version,
+    [string]$OggEnc,
+    [string]$OutDir
 )
 $ErrorActionPreference = 'Stop'
 
@@ -25,13 +29,21 @@ $Downloads = @(
 )
 
 $Repo = Split-Path -Parent $PSScriptRoot
+if (-not $Version) {
+    $m = Select-String -LiteralPath (Join-Path $Repo 'extractor\dhw_music.py') -Pattern "^VERSION = '([0-9.]+)'"
+    if (-not $m) { throw 'VERSION not found in extractor\dhw_music.py' }
+    $Version = $m.Matches[0].Groups[1].Value
+}
 $Cache = Join-Path $PSScriptRoot 'cache'
-$Release = Join-Path $Repo 'release'
+$Release = if ($OutDir) { [IO.Path]::GetFullPath($OutDir) } else { Join-Path $Repo 'release' }
 $Stage = Join-Path $Release 'stage'
 $Root = Join-Path $Stage 'DHW Music Extractor'
 $Zip = Join-Path $Release "DHW Music Extractor $Version.zip"
 if (-not $OggEnc) { $OggEnc = Join-Path $Repo 'native\oggenc\build\dhw_oggenc.exe' }
 
+if (Test-Path -LiteralPath $Zip) {
+    throw "$Zip already exists: a release is never overwritten. Bump the version, or move the old zip away."
+}
 if (-not (Test-Path -LiteralPath $OggEnc)) {
     throw "dhw_oggenc.exe not found at $OggEnc. Build it first (native\oggenc\build.ps1), or pass -OggEnc."
 }
@@ -74,17 +86,33 @@ Copy-Item -LiteralPath $OggEnc -Destination (Join-Path $Root 'bin\dhw_oggenc.exe
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.txt') -Destination (Join-Path $Root 'README.txt')
 Copy-Item -LiteralPath (Join-Path $Repo 'LICENSE') -Destination (Join-Path $Root 'LICENSE.txt')
 Copy-Item -LiteralPath (Join-Path $Repo 'THIRD_PARTY.md') -Destination (Join-Path $Root 'THIRD_PARTY.txt')
+$lic = Join-Path $Root 'licenses'
+New-Item -ItemType Directory -Force -Path $lic | Out-Null
+Get-ChildItem -LiteralPath (Join-Path $Repo 'licenses') -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $lic }
 
-# sanity: required files, and no dev-PC paths in what we wrote
+# sanity: required files
 $need = 'Extract DMC5 Music.bat','README.txt','LICENSE.txt','THIRD_PARTY.txt','extractor\dhw_music.py',
         'extractor\locate.py','extractor\extract_dmc5_music.py','extractor\wwise_bnk.py','python\python.exe',
-        'bin\vgmstream\vgmstream-cli.exe','bin\vgmstream\COPYING','bin\dhw_oggenc.exe'
+        'python\LICENSE.txt','bin\vgmstream\vgmstream-cli.exe','bin\vgmstream\COPYING','bin\dhw_oggenc.exe'
+# every licence text THIRD_PARTY.md points to
+$need += [regex]::Matches((Get-Content -Raw -LiteralPath (Join-Path $Repo 'THIRD_PARTY.md')), 'licenses\\[^`]+\.txt') |
+    ForEach-Object { $_.Value } | Sort-Object -Unique
+if (@($need | Where-Object { $_ -like 'licenses\*' }).Count -lt 9) { throw 'THIRD_PARTY.md names fewer licence texts than expected' }
 foreach ($n in $need) {
     if (-not (Test-Path -LiteralPath (Join-Path $Root $n))) { throw "release is missing $n" }
 }
 
-New-Item -ItemType Directory -Force -Path $Release | Out-Null
-if (Test-Path -LiteralPath $Zip) { Remove-Item -LiteralPath $Zip -Force }
+# sanity: no paths or names of the building PC in any text file we ship
+$bad = @('(?<![A-Za-z])J:[\\/]', 'C:[\\/]+Users')
+if ($env:USERNAME -and $env:USERNAME.Length -ge 3) { $bad += [regex]::Escape($env:USERNAME) }
+$texts = Get-ChildItem -LiteralPath $Root -Recurse -File |
+    Where-Object { $_.Extension -in '.txt','.md','.py','.bat','.ps1','.json','.ini','.cfg','._pth' -or $_.Name -in 'COPYING','LICENSE' }
+$found = $texts | Select-String -Pattern ($bad -join '|')
+if ($found) {
+    $where = ($found | ForEach-Object { $_.Path.Substring($Root.Length + 1) + ':' + $_.LineNumber }) -join ', '
+    throw "personal path or user name in the files to ship: $where"
+}
+
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($Stage, $Zip, [IO.Compression.CompressionLevel]::Optimal, $false)
 Remove-Item -LiteralPath $Stage -Recurse -Force

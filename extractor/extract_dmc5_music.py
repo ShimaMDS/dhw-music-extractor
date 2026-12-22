@@ -19,21 +19,22 @@ What it does, read-only on DMC5 (never writes into the DMC5 folder or any .pak):
  2. reads the bank with our own Wwise reader (wwise_bnk.py) and builds the theme's music tree from it: the event's Music Switch (states bgm_battle x BGM_SRANK), its playlists,
     segments (duration, entry / exit / user cues), tracks (clips, trims, loops, fades, BGM_SRANK_PARAM curves) and
     every transition rule; the same for the theme's "infinite riser" switch (BGM_RISER_CONTROL x BGM_SRANK);
- 3. decodes each referenced WEM (from the .pck, or the bank's DIDX) with vgmstream-cli, renders every track of every
-    segment to one stem on the segment's own timeline (0 = segment start, length = segment duration; clips placed
-    with their play-at / trim / loop, clip fades baked in), and encodes it with dhw_oggenc (Ogg Vorbis, or FLAC), checks the length
-    and records the stem's loudness for normalize_music.py;
- 4. writes manifest.json (see docs/b4-dmc5-music-research.md, "manifest") next to the stems in
-    <out>/<theme>/, default reframework/data/DevilHunterWilds/music/<theme>/.
+ 3. decodes each referenced WEM (from the .pck, or the bank's DIDX) with vgmstream-cli (the decoded length is checked
+    against the bank), renders every track of every segment to one stem on the segment's own timeline (0 = segment
+    start, length = segment duration; clips placed with their play-at / trim / loop, clip fades baked in, overlapping
+    clips mixed), encodes it with dhw_oggenc (Ogg Vorbis, or FLAC), checks the length and records its loudness;
+ 4. writes manifest.json (see docs/manifest-format.md), with the loudness gain, next to the stems in
+    <out>/<theme>/, default reframework/data/DevilHunterWilds/music/<theme>/. All of it is built in a temporary sibling
+    folder and swapped in at the end.
 
 Nothing from DMC5 is shipped with the mod: the player runs this on their own install.
 """
 import argparse
 import array
-import ctypes
 import glob
 import json
 import math
+import operator
 import os
 import shutil
 import struct
@@ -49,6 +50,7 @@ if HERE not in sys.path:               # python -I does not put the script's fol
     sys.path.insert(0, HERE)
 
 import locate        # noqa: E402  (paths of DMC5, Wilds and the helper tools)
+import normalize_music   # noqa: E402  (the track's loudness gain)
 import stemcheck     # noqa: E402  (dhw_oggenc runner + Ogg / FLAC length checks)
 from wwise_bnk import BinBank   # noqa: E402  (our own Wwise bank reader)
 
@@ -112,13 +114,17 @@ MB_PER_STEM_SECOND = 0.18   # FLAC of decoded 48 kHz stereo Vorbis, measured on 
 RANKS = ['SR_E', 'SR_D', 'SR_C', 'SR_B', 'SR_A', 'SR_S', 'SR_SS', 'SR_SSS']   # index = DMC5 rank (0 = E / none)
 BATTLE_STATES = ['off', 'on', 'on_fc', 'off_outro', 'on_stage', 'on_cutscene', 'silence']
 ENTRY_CUE, EXIT_CUE = 43573010, 1539036744
+RENDERER = 2                # written into the manifest. 1 (no key) let a later clip overwrite an earlier one
+OVERLAP_MS = 1.0            # shorter overlaps are rounding between abutting clips
+LENGTH_TOLERANCE_MS = 5.0   # decoded WEM vs the clip's src_duration_ms (DMC5's music matches within 1 ms)
+MANIFEST_TMP = 'manifest.json.tmp'
+ABSENT_TEXT = {'no_bank': 'not found in this DMC5 install',
+               'unreadable': 'its sound bank could not be read',
+               'no_event': "not in this DMC5 install's sound bank: DMC5's latest update file "
+                           '(re_chunk_000.pak.patch_005.pak) is missing, or a DMC5 music mod replaced the bank'}
 
-BELOW_NORMAL = 0x4000
-
-
-def low_priority():
-    if os.name == 'nt':
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), BELOW_NORMAL)
+BELOW_NORMAL = stemcheck.BELOW_NORMAL
+low_priority = stemcheck.low_priority
 
 
 def fnv1(name):
@@ -177,7 +183,8 @@ def zstd_decompress(raw, size):
 
 
 class PakSet:
-    """KPKA v4 reader: re_chunk_000.pak, its patches, then DLC paks (later ones override earlier)."""
+    """KPKA v4 reader: re_chunk_000.pak, its patches, then DLC paks (later ones override earlier). A pak that cannot be
+    read is skipped and noted in `warnings`."""
 
     def __init__(self, root):
         files = [os.path.join(root, 're_chunk_000.pak')]
@@ -185,22 +192,37 @@ class PakSet:
         files += sorted(glob.glob(os.path.join(root, '*', 're_dlc_000.pak')))
         self.index = {}
         self.files_read = []          # paks that were actually read, relative to root, in load order
+        self.warnings = []
         for fn in files:
-            if not os.path.isfile(fn) or os.path.getsize(fn) < 1000:
-                continue
-            with open(fn, 'rb') as f:
-                magic, major, minor, flags, count, _ = struct.unpack('<4sBBHII', f.read(16))
-                if magic != b'KPKA':
+            try:
+                if not os.path.isfile(fn) or os.path.getsize(fn) < 1000:
                     continue
-                if flags:
-                    raise RuntimeError('%s: pak feature flags 0x%x (not a DMC5 pak?)' % (fn, flags))
-                tbl = f.read(48 * count)
+                entries = self._table(fn)
+            except (OSError, RuntimeError, struct.error) as e:
+                self.warnings.append('skipped %s: %s' % (os.path.relpath(fn, root), e))
+                continue
             self.files_read.append(os.path.relpath(fn, root))
-            for i in range(count):
-                hl, hu, off, cs, ds, attr, _ = struct.unpack_from('<IIQQQQQ', tbl, i * 48)
-                self.index[(hl, hu)] = (fn, off, cs, ds, attr)
+            self.index.update(entries)
         if not self.index:
-            raise RuntimeError('no DMC5 paks found in %s' % root)
+            raise RuntimeError('no DMC5 paks could be read in %s%s' % (root, ''.join('\n  ' + w for w in self.warnings)))
+
+    @staticmethod
+    def _table(fn):
+        size = os.path.getsize(fn)
+        with open(fn, 'rb') as f:
+            magic, major, minor, flags, count, _ = struct.unpack('<4sBBHII', f.read(16))
+            if magic != b'KPKA':
+                raise RuntimeError('not a pak file')
+            if flags:
+                raise RuntimeError('pak feature flags 0x%x (not a DMC5 pak?)' % flags)
+            if 16 + 48 * count > size:
+                raise RuntimeError('the file table is cut off')
+            tbl = f.read(48 * count)
+        out = {}
+        for i in range(count):
+            hl, hu, off, cs, ds, attr, _ = struct.unpack_from('<IIQQQQQ', tbl, i * 48)
+            out[(hl, hu)] = (fn, off, cs, ds, attr)
+        return out
 
     def has(self, path):
         return path_key(path) in self.index
@@ -210,6 +232,8 @@ class PakSet:
         with open(fn, 'rb') as f:
             f.seek(off)
             raw = f.read(cs)
+        if len(raw) != cs:
+            raise RuntimeError('%s: %s is cut off' % (path, os.path.basename(fn)))
         c = attr & 0xF
         if c == 0:
             return raw
@@ -561,32 +585,59 @@ class Decoder:
         self.vgm, self.work, self.pck, self.pidx, self.media = vgmstream, work, pck, pck_index, media
         self.cache = {}
 
-    def get(self, wem_id):
-        """-> (rate, channels, array('h') interleaved)"""
-        if wem_id in self.cache:
-            return self.cache[wem_id]
+    def get(self, wem_id, expected_ms=None):
+        """-> (rate, channels, array('h') interleaved). `expected_ms` = the clip's src_duration_ms: the decoded length
+        must match it (vgmstream returns 0 even when its write fails or the WEM is cut)."""
+        if wem_id not in self.cache:
+            self.cache = {wem_id: self._decode(wem_id)}   # keep one: the same source is used by neighbouring tracks
+        rate, ch, a = self.cache[wem_id]
+        if expected_ms is not None:
+            got_ms = len(a) // ch * 1000.0 / rate
+            if abs(got_ms - expected_ms) > LENGTH_TOLERANCE_MS:
+                raise RuntimeError(self._damaged(wem_id, '%.3f s decoded, DMC5 says %.3f s' %
+                                                 (got_ms / 1000.0, expected_ms / 1000.0)))
+        return self.cache[wem_id]
+
+    def _damaged(self, wem_id, why):
+        return ('audio %d did not decode completely (%s). The disk may be full (temporary folder %s), or DMC5\'s '
+                'files are damaged (in Steam: Verify integrity of game files).' % (wem_id, why, self.work))
+
+    def _decode(self, wem_id):
         if wem_id in self.pidx:
             off, size = self.pidx[wem_id]
             data = self.pck[off:off + size]
+            if len(data) != size:
+                raise RuntimeError(self._damaged(wem_id, 'the sound package is cut off'))
         elif wem_id in self.media:
             data = self.media[wem_id]
         else:
             raise KeyError('WEM %d is in neither the package nor the bank' % wem_id)
         src = os.path.join(self.work, '%d.wem' % wem_id)
         dst = os.path.join(self.work, '%d.wav' % wem_id)
-        with open(src, 'wb') as f:
-            f.write(data)
-        run_quiet([self.vgm, '-o', dst, src], self.work)
-        with wave.open(dst, 'rb') as w:
-            rate, ch, sw = w.getframerate(), w.getnchannels(), w.getsampwidth()
-            if sw != 2:
-                raise RuntimeError('WEM %d: %d-byte samples' % (wem_id, sw))
+        try:
+            with open(src, 'wb') as f:
+                f.write(data)
+            try:
+                run_quiet([self.vgm, '-o', dst, src], self.work)
+                with wave.open(dst, 'rb') as w:
+                    rate, ch, sw = w.getframerate(), w.getnchannels(), w.getsampwidth()
+                    if sw != 2:
+                        raise RuntimeError('WEM %d: %d-byte samples' % (wem_id, sw))
+                    n = w.getnframes()
+                    raw = w.readframes(n)
+            except (OSError, EOFError, wave.Error) as e:
+                raise RuntimeError(self._damaged(wem_id, '%s: %s' % (type(e).__name__, e)))
+            except RuntimeError as e:
+                raise RuntimeError(self._damaged(wem_id, str(e)))
+            if len(raw) != n * ch * 2:
+                raise RuntimeError(self._damaged(wem_id, 'the WAV is shorter than its header says'))
             a = array.array('h')
-            a.frombytes(w.readframes(w.getnframes()))
-        os.remove(src)
-        os.remove(dst)
-        self.cache = {wem_id: (rate, ch, a)}   # keep one: the same source is used by neighbouring tracks
-        return self.cache[wem_id]
+            a.frombytes(raw)
+        finally:
+            for p in (src, dst):
+                if os.path.isfile(p):
+                    os.remove(p)
+        return rate, ch, a
 
 
 def interp_points(points, x):
@@ -600,22 +651,44 @@ def interp_points(points, x):
     return points[-1][1]
 
 
+def mix_clip(out, buf, t0, t1, ch, written):
+    """Add one rendered clip (`buf` = frames t0..t1) into the stem. Frames no earlier clip wrote are copied; frames
+    where clips overlap are summed with int16 saturation."""
+    if t1 <= t0:
+        return
+    pos = t0
+    for x, y in sorted((max(t0, x), min(t1, y)) for x, y in written if x < t1 and y > t0):
+        if x > pos:
+            out[pos * ch:x * ch] = buf[(pos - t0) * ch:(x - t0) * ch]
+            pos = x
+        if y > pos:
+            lo, hi, off = pos * ch, y * ch, t0 * ch
+            out[lo:hi] = array.array('h', [32767 if v > 32767 else -32768 if v < -32768 else v
+                                           for v in map(operator.add, out[lo:hi], buf[lo - off:hi - off])])
+            pos = y
+    if pos < t1:
+        out[pos * ch:t1 * ch] = buf[(pos - t0) * ch:]
+    written.append((t0, t1))
+
+
 def render_track(dec, track, seg_ms, notes):
-    """Render a track's clips on the segment timeline -> (rate, ch, array('h')) or None (no clips)."""
+    """Render a track's clips on the segment timeline -> (rate, ch, array('h')) or None (no clips). Each clip is
+    rendered and faded in its own buffer, then added to the stem (DMC5 overlaps clips to crossfade them)."""
     clips = [c for c in track['clips'] if c['subtrack'] == 0]
     if len(set(c['subtrack'] for c in track['clips'])) > 1:
         notes.append('track %d has %d subtracks (%s): rendered subtrack 0 only' %
                      (track['id'], track['subtracks'], track['track_type']))
     if not clips:
         return None
-    rate, ch, _ = dec.get(clips[0]['source'])
+    rate, ch, _ = dec.get(clips[0]['source'], clips[0]['src_duration_ms'])
     n_out = int(round(seg_ms * rate / 1000.0))
     out = array.array('h', bytes(2 * ch * n_out))
+    written = []                        # frame spans of the clips already in `out`
     loops = track['props'].get('Loop') is not None
     for ci, c in enumerate(track['clips']):
         if c['subtrack'] != 0:
             continue
-        r2, ch2, src = dec.get(c['source'])
+        r2, ch2, src = dec.get(c['source'], c['src_duration_ms'])
         if (r2, ch2) != (rate, ch):
             raise RuntimeError('track %d mixes formats' % track['id'])
         src_frames = len(src) // ch
@@ -626,11 +699,12 @@ def render_track(dec, track, seg_ms, notes):
         if t1 > t0 + src_frames and not loops:
             notes.append('track %d clip %d is longer than its source without a Loop property: looped anyway'
                          % (track['id'], ci))
+        buf = array.array('h', bytes(2 * ch * max(0, t1 - t0)))   # this clip alone: frames t0..t1
         t = t0
         while t < t1:                       # copy in runs, wrapping around the source (looping clips)
             sp = int(round(t - f_at)) % src_frames
             run = min(t1 - t, src_frames - sp)
-            out[t * ch:(t + run) * ch] = src[sp * ch:(sp + run) * ch]
+            buf[(t - t0) * ch:(t - t0 + run) * ch] = src[sp * ch:(sp + run) * ch]
             t += run
         clip_start_s = t0 / rate
         for a in track['automation']:
@@ -640,22 +714,41 @@ def render_track(dec, track, seg_ms, notes):
                 pts = a['points']
                 lo = int(round((clip_start_s + pts[0][0]) * rate))
                 hi = int(round((clip_start_s + pts[-1][0]) * rate))
-                for fr in range(max(lo, 0), min(hi, n_out)):
+                for fr in range(max(lo, t0), min(hi, t1)):
                     g = interp_points(pts, fr / rate - clip_start_s)
                     if g < 0.9999:
-                        base = fr * ch
+                        base = (fr - t0) * ch
                         for k in range(ch):
-                            out[base + k] = int(out[base + k] * g)
+                            buf[base + k] = int(buf[base + k] * g)
                 # outside the fade's points: before a fade-in is silent, after a fade-out is silent
                 if a['type'] == 'FadeIn' and pts[0][1] <= 0.0:
-                    for fr in range(t0, max(lo, t0)):
-                        out[fr * ch:(fr + 1) * ch] = array.array('h', bytes(2 * ch))
+                    end = min(max(lo, t0), t1)
+                    if end > t0:
+                        buf[:(end - t0) * ch] = array.array('h', bytes(2 * ch * (end - t0)))
                 if a['type'] == 'FadeOut' and pts[-1][1] <= 0.0 and hi < t1:
-                    out[hi * ch:t1 * ch] = array.array('h', bytes(2 * ch * (t1 - hi)))
+                    start = max(hi, t0)
+                    buf[(start - t0) * ch:] = array.array('h', bytes(2 * ch * (t1 - start)))
             else:
                 notes.append('track %d clip %d: %s automation not baked (%d points)' %
                              (track['id'], ci, a['type'], len(a['points'])))
+        mix_clip(out, buf, t0, t1, ch, written)
     return rate, ch, out
+
+
+def clips_overlap(clips, seg_ms):
+    """True if two audible clips of a stem share more than OVERLAP_MS of the segment timeline (renderer 1 cut the
+    earlier one off there instead of mixing the two)."""
+    spans = sorted((max(0.0, c['play_at_ms'] + c['begin_trim_ms']),
+                    min(seg_ms, c['play_at_ms'] + c['src_duration_ms'] + c['end_trim_ms']))
+                   for c in clips if c['subtrack'] == 0)
+    end = None
+    for a, b in spans:
+        if b <= a:
+            continue
+        if end is not None and min(end, b) - a > OVERLAP_MS:
+            return True
+        end = b if end is None else max(end, b)
+    return False
 
 
 def write_audio(path_noext, rate, ch, data, a, work):
@@ -955,29 +1048,52 @@ def pck_path(bank):
 
 class Session:
     """One run: the paks, a work folder, and each bank read at most once (with our own reader; `a.wwiser` = the dev-only
-    XML path)."""
+    XML path). Anything unreadable is skipped and noted in `warnings`."""
 
     def __init__(self, a, work):
         self.a, self.work = a, work
         self.ps = PakSet(a.dmc5)
         self.banks = {}
+        self.bad_banks = {}           # name -> why it could not be read
+        self.warnings = list(self.ps.warnings)
 
     def bank(self, name):
+        if name in self.bad_banks:
+            raise RuntimeError(self.bad_banks[name])
         if name not in self.banks:
-            bnk = self.ps.read(bnk_path(name))
-            wwiser = getattr(self.a, 'wwiser', None)
-            if wwiser:
-                with open(os.path.join(self.work, name + '.bnk'), 'wb') as f:
-                    f.write(bnk)
-                # wwiser: run from our own work folder, the .pyz passed by path (never run inside its download folder)
-                run_quiet([sys.executable, '-I', wwiser, '-d', 'xml', '-dn', name, name + '.bnk'], self.work)
-                self.banks[name] = (Bank(os.path.join(self.work, name + '.xml')), bnk)
-            else:
-                self.banks[name] = (BinBank(bnk), bnk)
+            try:
+                self.banks[name] = self._read_bank(name)
+            except Exception as e:
+                self.bad_banks[name] = 'the sound bank %s could not be read (%s: %s)' % (name, type(e).__name__, e)
+                self.warnings.append('skipped: ' + self.bad_banks[name])
+                raise RuntimeError(self.bad_banks[name])
         return self.banks[name]
 
+    def _read_bank(self, name):
+        bnk = self.ps.read(bnk_path(name))
+        wwiser = getattr(self.a, 'wwiser', None)
+        if not wwiser:
+            return BinBank(bnk), bnk
+        with open(os.path.join(self.work, name + '.bnk'), 'wb') as f:
+            f.write(bnk)
+        # wwiser: run from our own work folder, the .pyz passed by path (never run inside its download folder)
+        run_quiet([sys.executable, '-I', wwiser, '-d', 'xml', '-dn', name, name + '.bnk'], self.work)
+        return Bank(os.path.join(self.work, name + '.xml')), bnk
+
+    def why_absent(self, info):
+        """None if the track is here, else 'no_bank', 'unreadable' or 'no_event' (the bank is an older one that does not
+        have the track's event)."""
+        if not info.get('bank') or not self.ps.has(bnk_path(info['bank'])):
+            return 'no_bank'
+        try:
+            events = self.bank(info['bank'])[0].events()
+        except Exception:
+            return 'unreadable'
+        wanted = [info[k] for k in ('event', 'riser') if info.get(k)]
+        return None if all(fnv1(n) in events for n in wanted) else 'no_event'
+
     def present(self, info):
-        return bool(info.get('bank')) and self.ps.has(bnk_path(info['bank']))
+        return self.why_absent(info) is None
 
     def build(self, theme, info):
         bank, bnk = self.bank(info['bank'])
@@ -990,23 +1106,36 @@ class Session:
         return bank, bnk, build_manifest(bank, theme, info, sw_id, riser_id)
 
     def extract(self, theme, info):
+        """Render into a temporary sibling folder and swap it in at the end: a failed or interrupted redo leaves the
+        earlier copy of the track as it was."""
         a = self.a
         bank, bnk, m = self.build(theme, info)
         theme_dir = os.path.join(a.out, theme)
-        if not a.structure_only:        # a redo (--force) replaces this track's earlier stems, whatever their format
-            shutil.rmtree(os.path.join(theme_dir, 'audio'), ignore_errors=True)
-            if os.path.isfile(os.path.join(theme_dir, 'manifest.flac.json')):
-                os.remove(os.path.join(theme_dir, 'manifest.flac.json'))
-        os.makedirs(os.path.join(theme_dir, 'audio'), exist_ok=True)
-        dec = None
-        if not a.structure_only:
-            pck = self.ps.read(pck_path(info['bank'])) if self.ps.has(pck_path(info['bank'])) else b''
-            pidx = akpk_streams(pck) if pck else {}
-            dec = Decoder(a.vgmstream, self.work, pck, pidx, bank_media(bnk))
-        print('%s: %s (%s, %s)' % (theme, info['title'], info['bank'], m['type']), flush=True)
-        render_all(bank, m, dec, theme_dir, a, self.work)
-        with open(os.path.join(theme_dir, 'manifest.json'), 'w', encoding='utf-8') as f:
-            json.dump(m, f, indent=1)
+        if a.structure_only:
+            os.makedirs(os.path.join(theme_dir, 'audio'), exist_ok=True)
+            print('%s: %s (%s, %s)' % (theme, info['title'], info['bank'], m['type']), flush=True)
+            render_all(bank, m, None, theme_dir, a, self.work)
+            write_manifest_tmp(theme_dir, m)
+            os.replace(os.path.join(theme_dir, MANIFEST_TMP), os.path.join(theme_dir, 'manifest.json'))
+        else:
+            # leading dot: never a track id. Neither folder may show a manifest.json while it is being filled.
+            part = os.path.join(a.out, '.%s.partial' % theme)
+            old = os.path.join(a.out, '.%s.old' % theme)
+            recover(theme_dir, old)
+            shutil.rmtree(part, ignore_errors=True)
+            os.makedirs(os.path.join(part, 'audio'), exist_ok=True)
+            try:
+                pck = self.ps.read(pck_path(info['bank'])) if self.ps.has(pck_path(info['bank'])) else b''
+                pidx = akpk_streams(pck) if pck else {}
+                dec = Decoder(a.vgmstream, self.work, pck, pidx, bank_media(bnk))
+                print('%s: %s (%s, %s)' % (theme, info['title'], info['bank'], m['type']), flush=True)
+                render_all(bank, m, dec, part, a, self.work)
+                m['renderer'] = RENDERER
+                normalize_music.set_gain(m, theme)     # before the one write: never a track without its loudness
+                write_manifest_tmp(part, m)
+                swap_in(part, theme_dir, old)
+            finally:
+                shutil.rmtree(part, ignore_errors=True)
         print('wrote %s (%d nodes, %d notes)' % (os.path.join(theme_dir, 'manifest.json'), len(m['nodes']),
                                                  len(m['notes'])), flush=True)
         for n in m['notes']:
@@ -1020,14 +1149,61 @@ class Session:
         for b in names:
             if not self.ps.has(bnk_path(b)):
                 continue
-            bank, _ = self.bank(b)
-            evs = bank.events()
+            try:
+                evs = self.bank(b)[0].events()
+            except Exception:
+                continue                  # noted in self.warnings
             for n in range(1, 41):
                 ev = 'play_jukebox_%02d_battle' % n
                 if fnv1(ev) in evs and fnv1(ev) not in known:
                     extra['jukebox_%02d' % n] = dict(title='(jukebox %02d, title unknown)' % n, who='?', bank=b,
                                                      event=ev, riser=None, jukebox=n, conf='unknown')
         return extra
+
+
+def write_manifest_tmp(folder, m):
+    with open(os.path.join(folder, MANIFEST_TMP), 'w', encoding='utf-8') as f:
+        json.dump(m, f, indent=1)
+
+
+def recover(theme_dir, old):
+    """Finish or undo a swap_in that was cut off (the process was killed between its steps)."""
+    manifest = os.path.join(theme_dir, 'manifest.json')
+    if os.path.isfile(os.path.join(old, 'manifest.json')):
+        if not os.path.isdir(theme_dir):
+            os.rename(old, theme_dir)
+        elif not os.path.isfile(manifest) and os.path.isfile(os.path.join(theme_dir, MANIFEST_TMP)):
+            os.replace(os.path.join(theme_dir, MANIFEST_TMP), manifest)
+    if os.path.isfile(manifest):
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def swap_in(part, theme_dir, old):
+    """`part` (audio + manifest.json.tmp) becomes the track folder. The earlier folder is kept aside until that worked."""
+    had = os.path.isdir(theme_dir)
+    if had:
+        shutil.rmtree(old, ignore_errors=True)
+        try:
+            os.rename(theme_dir, old)
+        except OSError as e:
+            raise RuntimeError('could not replace %s because something in it is open. Close Monster Hunter Wilds (and '
+                               'any window showing that folder) and run this again; the earlier copy was left as it '
+                               'was. (%s)' % (theme_dir, e))
+    try:
+        os.rename(part, theme_dir)
+        os.replace(os.path.join(theme_dir, MANIFEST_TMP), os.path.join(theme_dir, 'manifest.json'))
+    except OSError:
+        if had:
+            if os.path.isdir(theme_dir):
+                os.rename(theme_dir, part)
+            os.rename(old, theme_dir)
+        raise
+    if had:
+        try:
+            os.remove(os.path.join(old, 'manifest.json'))   # first: the mod must never list the old copy as a track
+        except OSError:
+            pass
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def extracted_mb(out, theme):
@@ -1040,13 +1216,44 @@ def extracted_mb(out, theme):
     return total / 1e6
 
 
+def read_manifest(out, theme):
+    """The track's manifest, or None if it is missing or cannot be read (cut off, not JSON, not an object)."""
+    try:
+        with open(os.path.join(out, theme, 'manifest.json'), encoding='utf-8') as f:
+            m = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return m if isinstance(m, dict) else None
+
+
 def is_complete(out, theme):
-    p = os.path.join(out, theme, 'manifest.json')
-    if not os.path.isfile(p):
+    """True only for a readable manifest with its loudness value and every audio file. Never raises."""
+    m = read_manifest(out, theme)
+    if m is None:
         return False
-    m = json.load(open(p, encoding='utf-8'))
-    stems = [s for n in m['nodes'].values() if n['type'] == 'segment' for s in n['stems'] if s.get('clips')]
-    return bool(stems) and all(s.get('file') and os.path.isfile(os.path.join(out, theme, s['file'])) for s in stems)
+    try:
+        if not isinstance(m['mix_gain_db'], (int, float)):
+            return False
+        stems = [s for n in m['nodes'].values() if n['type'] == 'segment' for s in n['stems'] if s.get('clips')]
+        return bool(stems) and all(s.get('file') and os.path.isfile(os.path.join(out, theme, s['file']))
+                                   for s in stems)
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        return False
+
+
+def needs_redo(out, theme):
+    """True for a finished track that an older renderer got wrong: it has overlapping clips and was made before they
+    were mixed."""
+    if not is_complete(out, theme):
+        return False
+    m = read_manifest(out, theme)
+    try:
+        if int(m.get('renderer') or 1) >= RENDERER:
+            return False
+        return any(clips_overlap(s.get('clips') or [], n['duration_ms'])
+                   for n in m['nodes'].values() if n['type'] == 'segment' for s in n['stems'])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
 
 
 def do_list(s, out):
@@ -1054,15 +1261,17 @@ def do_list(s, out):
     themes.update(s.discover_extra())
     rows, missing, total = [], [], 0.0
     for tid, info in themes.items():
-        if not s.present(info):
-            missing.append((tid, info))
+        why = s.why_absent(info)
+        if why:
+            missing.append((tid, info, ABSENT_TEXT[why]))
             continue
         try:
             _, _, m = s.build(tid, info)
-        except KeyError as e:
-            missing.append((tid, dict(info, title=info['title'] + ' (event not found: %s)' % e)))
+            d = describe(m)
+        except Exception as e:
+            s.warnings.append('skipped %s: %s: %s' % (tid, type(e).__name__, e))
+            missing.append((tid, info, 'could not be read'))
             continue
-        d = describe(m)
         have = extracted_mb(out, tid)
         total += d['est_mb']
         rows.append((tid, info, d, have))
@@ -1075,22 +1284,17 @@ def do_list(s, out):
         if len(d['structure']) > 44:
             print('%-30s %s' % ('', d['structure']))
     print('\n%d battle tracks present, estimated %.0f MB as FLAC in total' % (len(rows), total))
-    for tid, info in missing:
-        print('not in this install: %s (%s%s)' % (info['title'], tid,
-                                                  ', jukebox %02d' % info['jukebox'] if info.get('jukebox') else ''))
+    for tid, info, why in missing:
+        print('not available: %s (%s%s): %s' % (info['title'], tid,
+                                                ', jukebox %02d' % info['jukebox'] if info.get('jukebox') else '', why))
     return rows
 
 
-def normalize(a, tid):
-    """Store the track's makeup gain (mix_gain_db) in its manifest from the loudness `extract` cached (normalize_music.py;
-    no ffmpeg: every stem was measured while it was encoded). DMC5's stems lack its bus gains."""
-    if a.structure_only:
-        return
-    import normalize_music as nm
-    try:
-        nm.process(os.path.join(a.out, tid), getattr(a, 'ffmpeg', None), False, False)
-    except Exception as e:  # the track still plays without it (gain 0), just quieter
-        print('%s: loudness measurement failed (%s); run tools\\music\\normalize_music.py later' % (tid, e))
+def print_warnings(s, done):
+    """Print the session's warnings that have not been printed yet; returns how many there are now."""
+    for w in s.warnings[done:]:
+        print('warning:', w, flush=True)
+    return len(s.warnings)
 
 
 def main():
@@ -1110,7 +1314,6 @@ def main():
     ap.add_argument('--vgmstream', help='vgmstream-cli.exe (default: bin\\vgmstream next to the tool)')
     ap.add_argument('--oggenc', help='dhw_oggenc.exe (default: bin next to the tool)')
     a = ap.parse_args()
-    a.ffmpeg = None
     if not (a.list or a.theme or a.all_battle):
         ap.error('give --list, --theme ID or --all-battle')
     a.dmc5 = a.dmc5 or locate.find_dmc5()
@@ -1134,10 +1337,13 @@ def main():
             ap.error('%s not found: %s' % (tool, need))
     low_priority()
     work = tempfile.mkdtemp(prefix='dhw_music_')
+    failed = []
     try:
         s = Session(a, work)
+        shown = print_warnings(s, 0)
         if a.list:
             do_list(s, a.out)
+            print_warnings(s, shown)
             return 0
         if a.theme:
             tid = ALIASES.get(a.theme, a.theme)
@@ -1146,29 +1352,37 @@ def main():
                 themes.update(s.discover_extra())
             if tid not in themes:
                 ap.error('unknown track id %s (see --list)' % a.theme)
-            if not s.present(themes[tid]):
-                raise SystemExit('%s: bank %s is not in this DMC5 install (missing update or DLC)' %
-                                 (tid, themes[tid]['bank']))
+            why = s.why_absent(themes[tid])
+            if why:
+                print_warnings(s, shown)
+                raise SystemExit('%s: %s (bank %s)' % (tid, ABSENT_TEXT[why], themes[tid]['bank']))
             s.extract(tid, themes[tid])
-            normalize(a, tid)
         else:
             themes = dict(THEMES)
             themes.update(s.discover_extra())
             for tid, info in themes.items():
-                if not s.present(info):
-                    print('skip %s: not in this install' % tid)
+                why = s.why_absent(info)
+                shown = print_warnings(s, shown)
+                if why:
+                    print('skip %s: %s' % (tid, ABSENT_TEXT[why]))
                     continue
-                if not a.force and not a.structure_only and is_complete(a.out, tid):
+                if not a.force and not a.structure_only and is_complete(a.out, tid) and not needs_redo(a.out, tid):
                     print('skip %s: already extracted' % tid)
                     continue
-                s.extract(tid, info)
-                normalize(a, tid)
+                try:
+                    s.extract(tid, info)
+                except Exception as e:  # one broken track shouldn't lose the others
+                    failed.append(tid)
+                    print('%s: FAILED: %s' % (tid, e), flush=True)
+        print_warnings(s, shown)
     finally:
         if a.keep_work:
             print('work folder kept:', work)
         else:
             shutil.rmtree(work, ignore_errors=True)
-    return 0
+    if failed:
+        print('did not finish: %s' % ', '.join(failed))
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':

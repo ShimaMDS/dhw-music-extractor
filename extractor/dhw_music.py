@@ -15,11 +15,11 @@ for the mod Devil Hunter - Wilds. Reads DMC5, never writes there. Run through `E
     --no-pause             don't wait for Enter at the end
 
 What `extract_dmc5_music.py` must offer (the adapter `Backend` below is the only code that touches it):
-    THEMES, ALIASES, Session(a, work) with .present(info) .discover_extra() .build(tid, info) .extract(tid, info),
-    describe(m) -> {'est_mb': FLAC MB, ...}, is_complete(out, tid), low_priority(), normalize(a, tid) (optional),
+    THEMES, ALIASES, Session(a, work) with .why_absent(info) .discover_extra() .build(tid, info) .extract(tid, info)
+    .warnings, describe(m) -> {'est_mb': FLAC MB, ...}, is_complete(out, tid), needs_redo(out, tid), low_priority(),
     where `a` has: dmc5, out, format ('ogg' | 'flac'), quality, structure_only, keep_work, vgmstream, oggenc.
-    Session.extract(tid, info) writes the stems in a.format itself (no separate to_ogg step).
-And `compress_music.main(argv)` must accept `--oggenc EXE` (no ffmpeg), as well as its existing options.
+    Session.extract(tid, info) writes the stems in a.format itself, with the manifest's loudness gain.
+And `compress_music` must offer `main(argv)` (with `--oggenc EXE`, no ffmpeg) and remove_leftover_flacs(track_dir).
 """
 import argparse
 import importlib.util
@@ -37,40 +37,60 @@ if HERE not in sys.path:               # python -I does not add the script folde
 
 import locate  # noqa: E402
 
-OGG_RATIO = 0.244          # Ogg q6 size / FLAC size (about 210 MB / 860 MB for all 20 tracks)
+VERSION = '0.1.2'
+OGG_RATIO = 0.244          # Ogg q6 size / FLAC size (all 21 tracks: about 970 MB as FLAC)
 FALLBACK_FLAC_MB = 43.0    # per track, when a size can't be estimated
 FORMAT_WORDS = {'ogg': 'ogg', 'compressed': 'ogg', 'flac': 'flac', 'original': 'flac'}
 
 PACKS = {'bgm_dlc_set_01': 'Battle Tracks pack 1 (Devil May Cry 1)',
          'bgm_dlc_set_02': 'Battle Tracks pack 2 (Devil May Cry 2)',
          'bgm_dlc_set_03': 'Battle Tracks pack 3 (Devil May Cry 3)',
-         'bgm_dlc_set_04': 'Battle Tracks pack 4 (Devil May Cry 4)',
-         'bgm_dlc_set_05_bst': 'Special Edition Battle Tracks pack'}
+         'bgm_dlc_set_04': 'Battle Tracks pack 4 (Devil May Cry 4)'}
 
-# Banks that are not DLC packs: what they need instead.
-UPDATES = {'bgm_ingame': "DMC5's latest update (re_chunk_000.pak.patch_005.pak)",
-           'bgm_m20_boss': 'the DMC5 game files (re_chunk_000.pak)'}
-
-# The character themes, all stored in DMC5's latest update. Missing ones get a clear message at the end.
-CHARACTER_IDS = ('nero', 'dante', 'v', 'vm', 'vergil')
+# Banks that are not DLC packs: the DMC5 file that has them. The Special Edition tracks' bank is in the update, not in a
+# DLC folder.
 PATCH_FILE = 're_chunk_000.pak.patch_005.pak'
+UPDATES = {'bgm_ingame': 'the DMC5 game files (re_chunk_000.pak)',
+           'bgm_m20_boss': 'the DMC5 game files (re_chunk_000.pak)',
+           'bgm_dlc_set_05_bst': "DMC5's latest update file (%s)" % PATCH_FILE}
+
+# The character themes. Missing ones get a clear message at the end. nero / dante / v are in the base pak;
+# vm (the rank-driven Bury the Light) and vergil need the latest update.
+CHARACTER_IDS = ('nero', 'dante', 'v', 'vm', 'vergil')
+UPDATE_IDS = ('vm', 'vergil')
 LOG_NAME = 'extract-log.txt'
+REDO_TEXT = 'extracted by an older version with a crossfade fault: extract again'
 
 
-def pack_name(bank):
-    return UPDATES.get(bank) or PACKS.get(bank, bank)
-
-
-def need_text(bank):
-    """'needs DLC: <pack>' for DLC packs, 'needs <update or files>' for the rest."""
+def need_text(bank, reason='no_bank', tid=None):
+    """Why a track is not available: a missing DLC pack, a missing DMC5 file, or a damaged one."""
+    if reason == 'unreadable':
+        return 'could not be read (damaged file: verify the DMC5 files in Steam)'
+    if reason == 'no_event':
+        if tid in UPDATE_IDS:
+            return "needs DMC5's latest update file (%s), which is missing" % PATCH_FILE
+        return "is not in this DMC5's %s bank (DMC5's files are incomplete, or a music mod replaced them)" % bank
     if bank in UPDATES:
         return 'needs ' + UPDATES[bank]
-    return 'needs DLC: ' + pack_name(bank)
+    return 'needs DLC: ' + PACKS.get(bank, bank)
 
 
-def missing_characters(rows):
-    """Titles of the character themes whose bank was not found, in catalogue order."""
-    return [r['title'] for r in rows if r['id'] in CHARACTER_IDS and not r['present']]
+def missing_help(rows):
+    """(titles, help lines) for the character themes that are not available."""
+    gone = [r for r in rows if r['id'] in CHARACTER_IDS and not r['present']]
+    lines = []
+
+    def update_only(r):            # the bank is there, or the track has its bank in the update itself
+        return r['id'] == 'vergil' or (r['id'] == 'vm' and r.get('reason') == 'no_event')
+    if any(not update_only(r) for r in gone):
+        lines += ["DMC5's battle music was not found complete: DMC5's files are incomplete, or a DMC5 music mod may",
+                  'have replaced them. In Steam: Devil May Cry 5 > Properties > Installed Files > "Verify integrity of',
+                  'game files" (or remove the mod), then run this tool again.']
+    if any(update_only(r) for r in gone):
+        lines += ["Bury the Light comes from DMC5's latest update file (%s), which is missing." % PATCH_FILE,
+                  'In Steam: Devil May Cry 5 > Properties > Installed Files > "Verify integrity of game files".',
+                  'Wait for it to finish, then run this tool again.']
+    return [r['title'] for r in gone], lines
 
 
 # ------------------------------------------------------------------------------------------------ backend
@@ -86,8 +106,13 @@ class Backend:
                                        ffmpeg=None, wwiser=None)
         self.emx.low_priority()
         self.work = tempfile.mkdtemp(prefix='dhw_music_')
-        self.session = self.emx.Session(self.a, self.work)
+        try:
+            self.session = self.emx.Session(self.a, self.work)
+        except BaseException:
+            self.close()           # no empty temporary folder left behind by a pak error
+            raise
         self._themes = None
+        self._warned = 0
 
     def themes(self):
         if self._themes is None:
@@ -97,22 +122,34 @@ class Backend:
         return self._themes
 
     def tracks(self):
-        """[{id, title, who, bank, present, est_flac_mb}] in catalogue order; jukebox 17 (never in DMC5) is left out."""
+        """[{id, title, who, bank, present, reason, est_flac_mb}] in catalogue order; jukebox 17 (never in DMC5) is left
+        out."""
         rows = []
         for tid, info in self.themes().items():
             if not info.get('bank'):
                 continue
-            present = bool(self.session.present(info))
+            reason = self.session.why_absent(info)
             est = FALLBACK_FLAC_MB
-            if present:
+            if reason is None:
                 try:
                     _, _, m = self.session.build(tid, info)
-                    est = float(self.emx.describe(m)['est_mb'])
-                except Exception:
-                    pass
+                except Exception as e:
+                    reason = 'unreadable'
+                    self.session.warnings.append('skipped %s: %s: %s' % (info['title'], type(e).__name__, e))
+                else:
+                    try:
+                        est = float(self.emx.describe(m)['est_mb'])
+                    except Exception:
+                        pass
             rows.append(dict(id=tid, title=info['title'], who=info.get('who', ''), bank=info['bank'],
-                             present=present, est_flac_mb=est))
+                             present=reason is None, reason=reason, est_flac_mb=est))
         return rows
+
+    def warnings(self):
+        """Warnings not handed out yet (skipped paks, banks, tracks)."""
+        new = self.session.warnings[self._warned:]
+        self._warned = len(self.session.warnings)
+        return new
 
     def paks_read(self):
         """Names of the DMC5 pak files that were read (relative to the DMC5 folder)."""
@@ -124,12 +161,20 @@ class Backend:
 
     def extract(self, tid):
         self.session.extract(tid, self.themes()[tid])
-        norm = getattr(self.emx, 'normalize', None)
-        if norm:
-            norm(self.a, tid)
 
     def is_complete(self, tid):
         return self.emx.is_complete(self.out, tid)
+
+    def needs_redo(self, tid):
+        return self.emx.needs_redo(self.out, tid)
+
+    def remove_leftover_flacs(self, tids):
+        """Delete FLACs an earlier compression could not (the game had them open). Returns (removed, still there)."""
+        cm = _load('compress_music')
+        total = [0, 0]
+        for tid in tids:
+            total = [x + y for x, y in zip(total, cm.remove_leftover_flacs(os.path.join(self.out, tid)))]
+        return tuple(total)
 
     def compress(self, tids):
         """Convert finished FLAC tracks to Ogg (verified stems only, FLACs deleted). Returns the failed track ids."""
@@ -159,17 +204,18 @@ def _load(name):
 # ------------------------------------------------------------------------------------------------ helpers
 
 def existing_format(out, tid):
-    """'flac' / 'ogg' for a finished track's saved audio, None if nothing there."""
-    d = os.path.join(out, tid, 'audio')
+    """'flac' / 'ogg': the format the track's manifest names (a FLAC that could not be deleted doesn't count); None if
+    there is no readable manifest."""
     try:
-        names = os.listdir(d)
-    except OSError:
+        with open(os.path.join(out, tid, 'manifest.json'), encoding='utf-8') as f:
+            m = json.load(f)
+        ext = {os.path.splitext(s['file'])[1].lower() for n in m['nodes'].values() if n['type'] == 'segment'
+               for s in n['stems'] if s.get('file')}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None
-    if any(n.lower().endswith('.flac') for n in names):
+    if '.flac' in ext:
         return 'flac'
-    if any(n.lower().endswith('.ogg') for n in names):
-        return 'ogg'
-    return None
+    return 'ogg' if '.ogg' in ext else None
 
 
 def folder_mb(path):
@@ -273,11 +319,13 @@ def show_tracks(env, rows, out, backend):
     p('Battle tracks in your DMC5:')
     for r in rows:
         if not r['present']:
-            p('  -  %-38s %s' % (r['title'], need_text(r['bank'])))
+            p('  -  %-38s %s' % (r['title'], need_text(r['bank'], r.get('reason') or 'no_bank', r['id'])))
             continue
         have = existing_format(out, r['id']) if backend.is_complete(r['id']) else None
         state = {'ogg': 'already extracted (Compressed)', 'flac': 'already extracted (Original quality)',
                  None: ''}[have]
+        if have and backend.needs_redo(r['id']):
+            state = REDO_TEXT
         p('  *  %-38s %s' % (r['title'], state))
     p('')
 
@@ -288,6 +336,7 @@ def run(argv, env=None):
     interactive = not a.yes
     backend = None
     out = None
+    log_dir = None                     # where extract-log.txt goes; None = no log
     log_lines = []
     shown = env.print
 
@@ -296,12 +345,18 @@ def run(argv, env=None):
         log_lines.append(text)
         shown(text)
 
+    def warn():
+        for w in backend.warnings():
+            p('Warning: %s' % w)
+
     env.print = p                      # helpers print through env too: everything lands in the log
     try:
-        p('DHW Music Extractor: DMC5 battle music for Devil Hunter - Wilds')
+        p('DHW Music Extractor %s: DMC5 battle music for Devil Hunter - Wilds' % VERSION)
         p('')
         dmc5 = find_dmc5(env, a.dmc5)
         out = find_out(env, a.out, dmc5)
+        if not a.list:
+            log_dir = out
         p('DMC5 folder:  %s' % dmc5)
         p('Output folder: %s' % out)
         p('')
@@ -319,12 +374,19 @@ def run(argv, env=None):
         p('DMC5 files read: %s' % (', '.join(paks) if paks else '(none)'))
         p('')
         rows = backend.tracks()
+        warn()
         show_tracks(env, rows, out, backend)
         present = [r for r in rows if r['present']]
         if a.list:
             return 0
         if not present:
             raise UserError('None of the DMC5 battle music was found in this install.')
+
+        gone, held = backend.remove_leftover_flacs([r['id'] for r in present])
+        if gone:
+            p('Removed %d old FLAC file(s) that were already compressed.' % gone)
+        if held:
+            p('%d old FLAC file(s) are still in use; they are removed on a later run.' % held)
 
         by_id = {r['id']: r for r in rows}
         if a.theme:
@@ -333,17 +395,20 @@ def run(argv, env=None):
                 tid = backend.resolve(name)
                 if tid is None or tid not in by_id:
                     raise UserError('Unknown track "%s". Use --list to see the ids.' % name)
-                if not by_id[tid]['present']:
-                    raise UserError('"%s" %s.' % (by_id[tid]['title'], need_text(by_id[tid]['bank'])))
-                todo.append(by_id[tid])
+                r = by_id[tid]
+                if not r['present']:
+                    raise UserError('"%s" %s.' % (r['title'], need_text(r['bank'], r.get('reason') or 'no_bank', tid)))
+                todo.append(r)
         else:
             todo = present
+        redo = {r['id']: existing_format(out, r['id']) for r in todo if backend.needs_redo(r['id'])}
         if not a.force:
-            todo = [r for r in todo if not backend.is_complete(r['id'])]
+            todo = [r for r in todo if r['id'] in redo or not backend.is_complete(r['id'])]
 
         failures = []
         if todo:
             flac_mb = sum(r['est_flac_mb'] for r in todo)
+            keep_format = False       # unattended redo: a track keeps the format it already has
             if fmt is None:
                 if interactive:
                     p('How should the music be saved?')
@@ -359,6 +424,7 @@ def run(argv, env=None):
                     p('')
                 else:
                     fmt = 'ogg'
+                    keep_format = True
             backend.a.format = fmt
             size = flac_mb * (OGG_RATIO if fmt == 'ogg' else 1)
             if interactive and not ask_yes(env, 'Extract %s (about %s)?' % (_count(todo), fmt_mb(size)), True):
@@ -367,6 +433,7 @@ def run(argv, env=None):
             p('')
             for i, r in enumerate(todo, 1):
                 p('[%d/%d] %s' % (i, len(todo), r['title']))
+                backend.a.format = (keep_format and redo.get(r['id'])) or fmt
                 try:
                     backend.extract(r['id'])
                 except KeyboardInterrupt:
@@ -375,6 +442,7 @@ def run(argv, env=None):
                     failures.append(r['title'])
                     p('  FAILED: %s' % e)
                     log_lines.append(traceback.format_exc())
+                warn()
             p('')
         else:
             p('Every track you have is already extracted.')
@@ -393,14 +461,12 @@ def run(argv, env=None):
                     for t in bad:
                         failures.append(by_id[t]['title'] + ' (compress)')
                     p('Done compressing.')
-        absent = missing_characters(rows)
+        absent, help_lines = ([], []) if a.theme else missing_help(rows)
         if absent:
             p('')
             p('NOT EXTRACTED: %s' % ', '.join(absent))
-            p('These character themes were not found in your Devil May Cry 5. They come from its latest update')
-            p('(%s). Your DMC5 is probably not fully updated.' % PATCH_FILE)
-            p('In Steam: Devil May Cry 5 > Properties > Installed Files > "Verify integrity of game files".')
-            p('Wait for it to finish, then run this tool again.')
+            for line in help_lines:
+                p(line)
         if failures:
             p('')
             p('These did not finish: %s' % ', '.join(failures))
@@ -423,12 +489,15 @@ def run(argv, env=None):
     except Exception as e:
         p('')
         p('Something went wrong: %s' % e)
-        p('If this keeps happening, tell the mod author what this window says.')
+        log_dir = out or env.root or env.loc.TOOL_ROOT
+        p('The details are saved in %s' % log_path(log_dir))
+        p('If this keeps happening, send that file to the mod author.')
+        log_lines.append(traceback.format_exc())
         return 1
     finally:
         env.print = shown
-        if out and not a.list:
-            write_log(out, log_lines)
+        if log_dir:
+            write_log(log_dir, log_lines)
         if backend is not None:
             try:
                 backend.close()
@@ -457,11 +526,9 @@ def _count(rows):
 def main(argv=None, env=None):
     argv = sys.argv[1:] if argv is None else argv
     env = env or Env()
-    try:
-        code = run(argv, env)
-    except SystemExit:
-        raise
-    if not ({'--yes', '-y', '--no-pause'} & set(argv)):
+    code = run(argv, env)
+    # The .bat does the pausing itself (it also has to when Python never gets this far) and says so with DHW_BAT.
+    if not ({'--yes', '-y', '--no-pause'} & set(argv)) and not os.environ.get('DHW_BAT'):
         try:
             env.input('\nPress Enter to close...')
         except EOFError:

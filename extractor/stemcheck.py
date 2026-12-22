@@ -18,6 +18,20 @@ class StemError(Exception):
     pass
 
 
+def low_priority():
+    """Run this process below normal priority (the game may be running). True if Windows accepted it."""
+    if os.name != 'nt':
+        return False
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.GetCurrentProcess.restype = wintypes.HANDLE     # the default (int) truncates the handle: the call then fails
+    k.GetCurrentProcess.argtypes = []
+    k.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.SetPriorityClass.restype = wintypes.BOOL
+    return bool(k.SetPriorityClass(k.GetCurrentProcess(), BELOW_NORMAL))
+
+
 def _run(cmd):
     flags = BELOW_NORMAL if os.name == 'nt' else 0
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)

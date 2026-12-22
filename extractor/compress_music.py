@@ -41,10 +41,7 @@ Q_KBPS = {0: 64, 1: 80, 2: 96, 3: 112, 4: 128, 5: 160, 6: 192, 7: 224, 8: 256, 9
 RATIO_Q6 = 0.232
 
 
-def low_priority():
-    if os.name == 'nt':
-        import ctypes
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), BELOW_NORMAL)
+low_priority = stemcheck.low_priority
 
 
 def start_lag_fast(a, b, ch):
@@ -106,6 +103,33 @@ def stems_of(m):
                     yield n, s
 
 
+def remove_leftover_flacs(track_dir):
+    """Delete the FLACs whose verified .ogg is the one in the manifest (an earlier run could not delete them: the game
+    had them open). Returns (removed, still there). An unreadable manifest removes nothing."""
+    removed = kept = 0
+    try:
+        with open(os.path.join(track_dir, 'manifest.json'), encoding='utf-8') as fh:
+            files = [s['file'] for _, s in stems_of(json.load(fh))]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return 0, 0
+    for f in files:
+        if not str(f).endswith('.ogg'):
+            continue
+        ogg = os.path.join(track_dir, f)
+        flac = ogg[:-4] + '.flac'
+        if not os.path.isfile(flac) or not os.path.isfile(ogg):
+            continue
+        try:
+            if stemcheck.ogg_frames(ogg) != stemcheck.flac_frames(flac):
+                kept += 1
+                continue
+            os.remove(flac)
+            removed += 1
+        except (OSError, stemcheck.StemError):
+            kept += 1
+    return removed, kept
+
+
 def process(music, tid, a, oggenc):
     d = os.path.join(music, tid)
     mpath = os.path.join(d, 'manifest.json')
@@ -126,6 +150,12 @@ def process(music, tid, a, oggenc):
     if a.dry_run:
         print('%-30s %3d stems  FLAC %7.1f MB  -> OGG q%s ~%6.1f MB' % (tid, len(todo), flac_mb, a.quality, est_mb))
         return flac_mb, est_mb, 0, 0
+    if a.delete_flac:
+        gone, held = remove_leftover_flacs(d)
+        if gone:
+            print('%-30s removed %d FLAC file(s) already compressed earlier' % (tid, gone))
+        if held:
+            print('%-30s %d old FLAC file(s) still in use; they are removed on a later run' % (tid, held))
     if not todo:
         print('%-30s nothing to convert' % tid)
         return 0, 0, 0, 0
@@ -158,10 +188,17 @@ def process(music, tid, a, oggenc):
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(m, f, indent=1)
     os.replace(tmp, mpath)
+    deleted = held = 0
     if a.delete_flac:
         for (s, p), r in zip(todo, results):
             if r['ok']:
-                os.remove(p)
+                try:
+                    os.remove(p)
+                    deleted += 1
+                except OSError:           # the game has it open: the manifest already points at the .ogg
+                    held += 1
+        if held:
+            print('  %d FLAC file(s) are in use (is the game running?): kept for now, removed on a later run' % held)
     lags = sorted(set(r.get('lag') for r in results if r['ok']))
     print('%-30s %3d stems  FLAC %7.1f MB  -> OGG %6.1f MB (x%.2f)  gapless ok %d/%d (start lags %s)%s' % (
         tid, len(todo), flac_mb, ok_mb, ok_mb / flac_mb if flac_mb else 0, len(todo) - fails, len(todo), lags,
@@ -201,7 +238,11 @@ def main(argv=None):
         if not os.path.isfile(os.path.join(a.music_dir, t, 'manifest.json')):
             print('%s: no manifest.json in %s' % (t, a.music_dir))
             continue
-        r = process(a.music_dir, t, a, oggenc)
+        try:
+            r = process(a.music_dir, t, a, oggenc)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, stemcheck.StemError) as e:
+            print('%s: not converted (%s: %s)' % (t, type(e).__name__, e))
+            r = (0, 0, 0, 1)
         tot = [x + y for x, y in zip(tot, r)]
     if len(tids) > 1 or a.dry_run:
         print('TOTAL FLAC %.0f MB -> OGG %s%.0f MB%s' % (tot[0], '~' if a.dry_run else '', tot[1],

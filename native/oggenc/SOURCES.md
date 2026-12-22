@@ -10,4 +10,5 @@ Only the `config.h` / `ogg\config_types.h` stand-ins in `cfg\` are ours.
 | libvorbis (+ libvorbisenc) | 1.3.7 | https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.gz | 0e982409a9c3fc82ee06e08205b1355e5c6aa4c36bca58146ef399621b0ce5ab | BSD 3-clause (Xiph.Org) |
 | libFLAC | 1.4.3 | https://downloads.xiph.org/releases/flac/flac-1.4.3.tar.xz | 6c58e69cd22348f441b861092b825e591d0b822e106de6eb0ee4d05d27205b70 | BSD 3-clause (Xiph.Org); the FLAC programs are GPL but only libFLAC (+ `src\share\win_utf8_io`) is used |
 
-The licence texts are inside each tarball (`COPYING`); a release must ship them (see `THIRD_PARTY.md`).
+The licence texts are inside each tarball (`COPYING`); copies are in `licenses\` at the repo root, which the release
+ships (see `THIRD_PARTY.md`). Refresh them when a version here changes.
