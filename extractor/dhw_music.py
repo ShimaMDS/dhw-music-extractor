@@ -37,7 +37,7 @@ if HERE not in sys.path:               # python -I does not add the script folde
 
 import locate  # noqa: E402
 
-VERSION = '0.1.2'
+VERSION = '0.1.3'
 OGG_RATIO = 0.244          # Ogg q6 size / FLAC size (all 21 tracks: about 970 MB as FLAC)
 FALLBACK_FLAC_MB = 43.0    # per track, when a size can't be estimated
 FORMAT_WORDS = {'ogg': 'ogg', 'compressed': 'ogg', 'flac': 'flac', 'original': 'flac'}

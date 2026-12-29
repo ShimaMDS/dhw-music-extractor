@@ -9,7 +9,7 @@ Up to 21 tracks, depending on what your DMC5 has:
 | Tracks | Where DMC5 keeps them |
 | --- | --- |
 | Devil Trigger, Subhuman, Crimson Cloud (rank-driven), Silver Bullet | the base game (`re_chunk_000.pak`) |
-| Bury the Light (rank-driven), Bury the Light and the other 3 Special Edition tracks | DMC5's latest update (`re_chunk_000.pak.patch_005.pak`) |
+| Bury the Light (rank-driven), Vergil Battle-1 (DMC3 SE), Beowulf Battle, Let's Just See, Devils Never Cry HR/HM Ver. | DMC5's latest update (`re_chunk_000.pak.patch_005.pak`) |
 | 12 tracks from Devil May Cry 1 to 4 | the four Battle Tracks DLC packs, 3 each |
 
 The rank-driven themes are saved as stems plus a manifest of DMC5's music logic, the others as intro + loop.

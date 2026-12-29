@@ -28,7 +28,8 @@ How to use
 Later
   - Run it again any time: finished tracks are skipped. Bought a DLC pack? Run it again to add those tracks.
   - New version of this tool? Run it again: a track an older version got wrong is offered again. Version 0.1.2
-    fixes crossfades in Bury the Light (rank-driven), where the music dropped out for a moment.
+    fixes crossfades in Bury the Light (rank-driven), where the music dropped out for a moment. Version 0.1.3 only
+    corrects four track names: no need to extract anything again.
   - Tracks saved as Original quality can be converted to Compressed afterwards: the tool offers it when it finds
     them (it frees about three quarters of their space).
   - To redo a track, close Monster Hunter Wilds first. The earlier copy stays until the new one is complete.

@@ -2,6 +2,7 @@
 Needs the cached downloads in package\\cache and a built dhw_oggenc.exe. Prints `ok`; exits non-zero on failure."""
 import getpass
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,7 +35,9 @@ def test_release(tmp):
     code, text = build(repo, out)
     assert code == 0, text
     zips = [n for n in os.listdir(out) if n.endswith('.zip')]
-    assert zips == ['DHW Music Extractor 0.1.2.zip'], zips
+    with open(os.path.join(REPO, 'extractor', 'dhw_music.py'), encoding='utf-8') as f:
+        version = re.search(r"^VERSION = '([^']+)'", f.read(), re.M).group(1)
+    assert zips == ['DHW Music Extractor %s.zip' % version], zips
     zpath = os.path.join(out, zips[0])
     with zipfile.ZipFile(zpath) as z:
         names = {n.replace('\\', '/').split('/', 1)[1] for n in z.namelist()}
