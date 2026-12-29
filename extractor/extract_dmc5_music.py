@@ -81,7 +81,10 @@ THEMES = {
 # DMC5's battle-track list (message file battletracks.msg: BattleTracks_menu_0030 .. 0190, after the three character
 # themes 0000-0020) in order = jukebox numbers 01..17. The events play_jukebox_NN_battle sit in the DLC packs in
 # groups of three (set_01 = 01-03 .. set_04 = 10-12), which matches the list's grouping by source game (DMC1, DMC2,
-# DMC3, DMC4), and set_05_bst = 13-16 = the four Special Edition entries.
+# DMC3, DMC4). set_05_bst = 13-16 = the list's Special Edition entries without its first one: Bury the Light is not a
+# jukebox event, it only exists as the rank-driven play_vm_battle (`vm`). Matched 2026-12-29 against the official
+# soundtrack "Vergil's Rebirth Sound Selection" (0.91-0.99, every other song below 0.52). Up to 0.1.2 the four titles were
+# one place off; the ids are folder names and keep their old, wrong names so finished extractions stay valid.
 JUKEBOX = [
     # (number, id, title, origin from BattleTracks_text, bank)
     (1, 'dmc1_public_enemy', 'Public Enemy', 'Devil May Cry / Dante combat music 1', 'bgm_dlc_set_01'),
@@ -97,18 +100,19 @@ JUKEBOX = [
     (11, 'dmc4_lock_and_load_blackened', 'Lock and Load -Blackened Angel mix-', 'Devil May Cry 4 / Dante combat music',
      'bgm_dlc_set_04'),
     (12, 'dmc4_sworn_through_swords', 'Sworn Through Swords', 'Devil May Cry 4 / Berial fight', 'bgm_dlc_set_04'),
-    (13, 'vergil', 'Bury the Light', 'Devil May Cry 5 SE / Vergil combat music', 'bgm_dlc_set_05_bst'),
-    (14, 'dmc3se_vergil_battle_1', 'Vergil Battle-1', 'Devil May Cry 3 SE / Vergil combat music', 'bgm_dlc_set_05_bst'),
-    (15, 'dmc3_beowulf_battle', 'Beowulf Battle', 'Devil May Cry 3 / Beowulf fight', 'bgm_dlc_set_05_bst'),
-    (16, 'dmc4se_lets_just_see', "Let's Just See", "Devil May Cry 4 SE / Vergil's arrival to Fortuna",
+    (13, 'vergil', 'Vergil Battle-1', 'Devil May Cry 3 SE / Vergil combat music', 'bgm_dlc_set_05_bst'),
+    (14, 'dmc3se_vergil_battle_1', 'Beowulf Battle', 'Devil May Cry 3 / Beowulf fight', 'bgm_dlc_set_05_bst'),
+    (15, 'dmc3_beowulf_battle', "Let's Just See", "Devil May Cry 4 SE / Vergil's arrival to Fortuna",
      'bgm_dlc_set_05_bst'),
-    (17, 'dmc_devils_never_cry_hrhm', '"DEVILS NEVER CRY" HR/HM Ver.', 'From the album "DEVIL MAY CRY" HR/HM Ver.', None),
+    (16, 'dmc4se_lets_just_see', 'Devils Never Cry HR/HM Ver.', 'Devil May Cry 5 SE / HR/HM album version',
+     'bgm_dlc_set_05_bst'),
 ]
 for _n, _id, _t, _w, _b in JUKEBOX:
     THEMES[_id] = dict(title=_t, who=_w, bank=_b, event='play_jukebox_%02d_battle' % _n, riser=None, jukebox=_n,
                        conf='~85% (list order within the pack; pack = source game: ~95%)')
-THEMES['vergil']['conf'] = '~95% (list order; the SE pack)'
-ALIASES = {'bury_the_light': 'vergil', 'devil_trigger': 'nero', 'subhuman': 'dante',
+for _id in ('vergil', 'dmc3se_vergil_battle_1', 'dmc3_beowulf_battle', 'dmc4se_lets_just_see'):
+    THEMES[_id]['conf'] = 'certain (matched against the official soundtrack)'
+ALIASES = {'bury_the_light': 'vm', 'devil_trigger': 'nero', 'subhuman': 'dante',
            'crimson_cloud': 'v'}
 MB_PER_STEM_SECOND = 0.18   # FLAC of decoded 48 kHz stereo Vorbis, measured on the first extractions
 RANKS = ['SR_E', 'SR_D', 'SR_C', 'SR_B', 'SR_A', 'SR_S', 'SR_SS', 'SR_SSS']   # index = DMC5 rank (0 = E / none)

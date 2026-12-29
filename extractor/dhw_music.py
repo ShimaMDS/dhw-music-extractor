@@ -55,8 +55,8 @@ UPDATES = {'bgm_ingame': 'the DMC5 game files (re_chunk_000.pak)',
            'bgm_dlc_set_05_bst': "DMC5's latest update file (%s)" % PATCH_FILE}
 
 # The character themes. Missing ones get a clear message at the end. nero / dante / v are in the base pak;
-# vm (the rank-driven Bury the Light) and vergil need the latest update.
-CHARACTER_IDS = ('nero', 'dante', 'v', 'vm', 'vergil')
+# vm (Bury the Light) needs the latest update, as does `vergil` (Vergil Battle-1, see JUKEBOX in extract_dmc5_music.py).
+CHARACTER_IDS = ('nero', 'dante', 'v', 'vm')
 UPDATE_IDS = ('vm', 'vergil')
 LOG_NAME = 'extract-log.txt'
 REDO_TEXT = 'extracted by an older version with a crossfade fault: extract again'
@@ -81,7 +81,7 @@ def missing_help(rows):
     lines = []
 
     def update_only(r):            # the bank is there, or the track has its bank in the update itself
-        return r['id'] == 'vergil' or (r['id'] == 'vm' and r.get('reason') == 'no_event')
+        return r['id'] == 'vm' and r.get('reason') == 'no_event'
     if any(not update_only(r) for r in gone):
         lines += ["DMC5's battle music was not found complete: DMC5's files are incomplete, or a DMC5 music mod may",
                   'have replaced them. In Steam: Devil May Cry 5 > Properties > Installed Files > "Verify integrity of',
@@ -122,8 +122,7 @@ class Backend:
         return self._themes
 
     def tracks(self):
-        """[{id, title, who, bank, present, reason, est_flac_mb}] in catalogue order; jukebox 17 (never in DMC5) is left
-        out."""
+        """[{id, title, who, bank, present, reason, est_flac_mb}] in catalogue order."""
         rows = []
         for tid, info in self.themes().items():
             if not info.get('bank'):
